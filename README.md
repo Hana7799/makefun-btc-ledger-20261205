@@ -24,7 +24,8 @@ to the known window and trade blind in the final.
 
 Systems: volatility-normalized 8/16/32-candle momentum z · EMA(8/32) trend
 confirmation · cross-sectional top-2 ranking · breadth gate (≥2 of 3 up) ·
-chase cap · per-asset caps ETH 100 / SOL 90 / RAY 40 · pyramid adds ·
+stale-signal exclusion (>2 steps unseen) · chase cap · per-asset caps
+ETH 100 / SOL 90 / RAY 40 · pyramid adds · pending-aware buy sizing ·
 2.3% trailing stop · 3.5% equity drawdown guard · 12-step cooldown ·
 qualifying-trade fallback · exact integer-pBTC ledger mirror.
 Full detail in [STRATEGY.md](STRATEGY.md).

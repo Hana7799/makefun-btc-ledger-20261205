@@ -15,16 +15,20 @@ Design (pure causal, no hardcoded timestamps/prices, deterministic):
   the noisiest asset (RAY) whose short-horizon momentum mean-reverts.
 - Cross-sectional gates: only the top-2 ranked assets may be bought, and at
   least 2 of 3 assets must be in an uptrend (breadth), unless the leader's
-  signal is overwhelming. When all three trend down versus BTC the bot stays
-  in BTC, which is the winning position in a falling-alt window.
+  signal is overwhelming. An asset unseen for more than 2 steps is excluded
+  from ranking and breadth: with candles missing, its close-count horizons
+  span more real time than the others', so its z is not comparable. When all
+  three trend down versus BTC the bot stays in BTC, which is the winning
+  position in a falling-alt window.
 - Entry quality gates: z >= 1.05, 16-candle momentum >= 0.5%, 32-candle
   momentum >= 0.8%, and a chase cap (16-candle momentum <= 3%) so spikes are
   not bought at their top. Warmup 24 candles.
 - Sizing: strength- and volatility-scaled target weight (ETH cap 100%,
   SOL 90%, RAY 40%), second-ranked asset scaled by 0.45, pyramid adds of up
   to 45% of E when a held position keeps confirming. Minimum order 20% of E
-  is respected by construction; buys never exceed the BTC balance net of
-  pending buys.
+  is respected by construction; every buy (pyramid adds included) is sized
+  against the BTC balance net of pending buys, shrinking to the affordable
+  whole percent rather than overcommitting and silently failing to fill.
 - Exits: trailing stop 2.3% below the position's peak close, trend-break
   exit (z < 0.15 or negative 16-candle momentum with trend off), an equity
   drawdown guard (exit weak positions once equity drawdown exceeds 3.5%),
@@ -64,6 +68,7 @@ MIN_HOLD = 8
 COOLDOWN = 12
 TOP_N = 2
 MIN_BREADTH = 2
+STALE_STEPS = 2
 BASE_W = 0.6
 Z_SCALE = 0.8
 SECOND_FRAC = 0.45
@@ -85,6 +90,7 @@ class LedgerKeeper:
         self.first_t = None
         self.step = 0
         self.last_trade_step = {a: -99 for a in ASSETS}
+        self.last_step = {a: -99 for a in ASSETS}
         self.entry_step = {a: -99 for a in ASSETS}
         self.pos_peak = {a: 0.0 for a in ASSETS}
         self.eq_peak = 1.0
@@ -163,6 +169,16 @@ class LedgerKeeper:
         }
 
     def _buy(self, asset, pct, equity):
+        # Size against BTC net of pending buys: an order that overcommits
+        # the balance does not fill at the next open, yet would still set
+        # last_trade_step and block a retry for COOLDOWN steps. Shrink to
+        # the affordable whole percent; below the 20% minimum, hold.
+        pending_spend = sum(amt for _, act, amt, _ in self.pending if act == "buy")
+        avail = self.btc - pending_spend
+        if equity * pct // 100 > avail:
+            pct = int(100 * avail / equity) if equity and avail > 0 else 0
+            if pct < 20:
+                return {"action": "hold"}
         spend = equity * pct // 100
         self.pending.append([asset, "buy", spend, self.step])
         self.last_trade_step[asset] = self.step
@@ -174,6 +190,7 @@ class LedgerKeeper:
         self.step = max(0, round((t - self.first_t) / 900000))
         self.fill_pending(asset, open_px)
         self.closes[asset].append(close_px)
+        self.last_step[asset] = self.step
         eq = self.equity() / SCALE
         self.eq_peak = max(self.eq_peak, eq)
         dd = 1 - eq / self.eq_peak if self.eq_peak > 0 else 0.0
@@ -182,7 +199,14 @@ class LedgerKeeper:
         sig = self.signal(asset)
         if sig is None:
             return {"action": "hold"}
-        sigs = {a: self.signal(a) for a in ASSETS}
+        # Ranking/breadth only over fresh signals: an asset missing for
+        # more than STALE_STEPS steps has close-count horizons spanning
+        # more real time than the others, so its z is not comparable and
+        # its stale trend must not count toward breadth.
+        sigs = {
+            a: self.signal(a) if self.step - self.last_step[a] <= STALE_STEPS else None
+            for a in ASSETS
+        }
         ranked = sorted((a for a in ASSETS if sigs[a]), key=lambda a: -sigs[a]["z"])
         breadth = sum(1 for a in ASSETS if sigs[a] and sigs[a]["trend"] and sigs[a]["z"] > 0)
         equity = self.equity()
@@ -206,19 +230,23 @@ class LedgerKeeper:
                 self.last_trade_step[asset] = step
                 self.cooldown_until = step + COOLDOWN
                 return {"action": "sell", "pct": pct}
-            # Pyramid: add while the position keeps confirming.
+            # Pyramid: add while the position keeps confirming. The cash
+            # gate and _buy both net out pending buys, so an add cannot
+            # overcommit BTC already promised to another asset's order.
+            pending_spend = sum(
+                amt for _, act, amt, _ in self.pending if act == "buy"
+            )
             if (
                 step < NO_BUY_AFTER
                 and sig["trend"]
                 and sig["z"] > ENTRY_Z + 0.25
                 and weight < CAP[asset] - 0.15
                 and step - self.last_trade_step[asset] >= COOLDOWN
-                and self.btc > 0.15 * equity
+                and self.btc - pending_spend > 0.15 * equity
             ):
                 add = min(CAP[asset] - weight, 0.45)
                 pct = max(20, min(100, int(round(100 * add))))
-                if equity * pct // 100 <= self.btc:
-                    return self._buy(asset, pct, equity)
+                return self._buy(asset, pct, equity)
             return {"action": "hold"}
 
         if step >= NO_BUY_AFTER:
@@ -268,11 +296,7 @@ class LedgerKeeper:
         if target < 0.18:
             return {"action": "hold"}
         pct = max(20, min(100, int(round(100 * target))))
-        pending_spend = sum(amt for _, act, amt, _ in self.pending if act == "buy")
-        if equity * pct // 100 > self.btc - pending_spend:
-            pct = int(100 * (self.btc - pending_spend) / equity) if equity else 0
-            if pct < 20:
-                return {"action": "hold"}
+        # _buy shrinks pct to what BTC net of pending buys affords.
         return self._buy(asset, pct, equity)
 
 
@@ -288,9 +312,15 @@ def main():
             asset = msg["asset"]
             if asset not in ASSETS:
                 raise ValueError(asset)
-            decision = bot.decide(
-                asset, int(msg["t"]), int(msg["open"]), int(msg["close"])
-            )
+            open_px = int(msg["open"])
+            close_px = int(msg["close"])
+            if open_px <= 0 or close_px <= 0:
+                # Corrupt candle: hold without feeding it to decide(), so
+                # the bad price never lands in closes where math.log in
+                # _signal would fail on it and poison later signals.
+                decision = {"action": "hold"}
+            else:
+                decision = bot.decide(asset, int(msg["t"]), open_px, close_px)
         except Exception:
             decision = {"action": "hold"}
         out.write(json.dumps(decision, separators=(",", ":")) + "\n")

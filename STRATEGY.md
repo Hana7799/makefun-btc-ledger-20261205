@@ -21,15 +21,21 @@ confirmation: close above EMA(32) and EMA(8) above EMA(32).
 **Entry gates (all must pass).** Warmup 24 candles; z ≥ 1.05; 16-candle
 momentum ≥ +0.5%; 32-candle momentum ≥ +0.8%; chase cap 16-candle momentum
 ≤ +3% (never buy a spike top); asset ranked top-2 cross-sectionally; breadth
-≥ 2 of 3 assets in uptrend unless the leader's z ≥ 1.55. When all three trend
-down versus BTC, the bot simply stays in BTC — the winning position in a
-falling-alt window, and the reason a qualifying-trade fallback exists (below).
+≥ 2 of 3 assets in uptrend unless the leader's z ≥ 1.55. An asset unseen for
+more than 2 steps is excluded from ranking and breadth — with candles
+missing, its close-count horizons span more real time than the others', so
+its z is not comparable and its stale trend must not count toward breadth.
+When all three trend down versus BTC, the bot simply stays in BTC — the
+winning position in a falling-alt window, and the reason a qualifying-trade
+fallback exists (below).
 
 **Sizing.** Strength- and volatility-scaled target weight with per-asset caps
 (ETH 100%, SOL 90%, RAY 40%); the second-ranked asset is scaled by 0.45;
 pyramid adds up to 45% of E while a held position keeps confirming (z ≥ 1.30).
-Buys never exceed the BTC balance net of pending buys; the 20% minimum order
-is respected by construction.
+Every buy — pyramid adds included — is sized against the BTC balance net of
+pending buys, shrinking to the affordable whole percent rather than
+overcommitting and silently failing to fill (which would still burn the
+12-step cooldown); the 20% minimum order is respected by construction.
 
 **Exits.** Trailing stop 2.3% below the position's peak close; trend-break
 exit (z < 0.15, or negative 16-candle momentum with trend off); equity
